@@ -331,9 +331,9 @@ void RunEcdhPfrPSI(const Config& cfg) {
   auto t0 = std::chrono::high_resolution_clock::now();
   auto [r_s, r_r] = coproto::sync_wait(macoro::when_all_ready(
       EcdhPsiSend(socks[0], cuckoo, receiver_items.size(), sendershares,
-                  sender_prng),
+                  sender_prng, cfg.threads),
       EcdhPsiRecv(socks[1], receiver_items, sender_items.size(), receivershares,
-                  psi_result, receiver_prng)));
+                  psi_result, receiver_prng, cfg.threads)));
   r_s.result();
   r_r.result();
   auto t1 = std::chrono::high_resolution_clock::now();

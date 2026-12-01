@@ -17,8 +17,8 @@
 #include <coproto/Socket/Socket.h>
 #include <cryptoTools/Common/Defines.h>
 #include <cryptoTools/Crypto/PRNG.h>
-#include <cryptoTools/Crypto/RCurve.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -27,26 +27,31 @@
 
 namespace pfrpsi {
 
+// Fast constant-time Curve25519 (X25519, RFC 7748) ECDH-PSI helper.
+// Uses 5-limb radix-2^51 __uint128_t arithmetic, Montgomery batch Z-inversion,
+// AES-NI point hashing, and compressed second-round masks.
 class EcdhPsi {
  public:
+  static constexpr size_t kPointSize = 32;
+
   explicit EcdhPsi(oc::PRNG& prng);
 
-  static constexpr size_t kPointSize = oc::REccPoint::size;
-
+  // H(in[i] || shares[i])^sk -> 32-byte Montgomery u-coordinates
   void MaskBlocksSender(const std::vector<oc::block>& in,
                         const std::vector<int64_t>& shares,
                         std::vector<uint8_t>& out_buf) const;
 
+  // H(in[i] || shares[h_k(in[i])])^sk for k=1..3 -> 32-byte u-coordinates
   void MaskBlocksRecv(const std::vector<oc::block>& in,
                       const std::vector<int64_t>& shares, size_t cuckoosize,
                       std::vector<uint8_t>& out_buf) const;
 
-  void MaskSerializedPoints(const std::vector<uint8_t>& in_buf,
-                            std::vector<uint8_t>& out_buf) const;
+  // Second-round scalar multiplication: u_in[i]^sk -> AES-NI hashed oc::block
+  void MaskPointsToHashes(const std::vector<uint8_t>& in_buf,
+                          std::vector<oc::block>& out_hashes) const;
 
  private:
-  oc::REllipticCurve curve_;
-  std::vector<uint8_t> sk_bytes_;
+  std::array<uint8_t, 32> sk_;
 };
 
 // DH-based P^2FRPSI Receiver (Party 1) as a native coproto::task coroutine.
@@ -54,12 +59,14 @@ coproto::task<void> EcdhPsiRecv(coproto::Socket& chl,
                                 const std::vector<oc::block>& x, size_t size_y,
                                 const std::vector<int64_t>& receivershares,
                                 std::vector<int32_t>& intersection_out,
-                                oc::PRNG& prng);
+                                oc::PRNG& prng, size_t num_threads = 8,
+                                size_t ssp = 40);
 
 // DH-based P^2FRPSI Sender (Party 0) as a native coproto::task coroutine.
 coproto::task<void> EcdhPsiSend(coproto::Socket& chl,
                                 const CuckooHash& cuckoo_hash, size_t size_x,
                                 const std::vector<int64_t>& sendershares,
-                                oc::PRNG& prng);
+                                oc::PRNG& prng, size_t num_threads = 8,
+                                size_t ssp = 40);
 
 }  // namespace pfrpsi
