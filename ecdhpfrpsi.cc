@@ -12,299 +12,237 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "examples/pfrpsi/ecdhpfrpsi.h"
+#include "ecdhpfrpsi.h"
 
-#include <cstddef>
-#include <cstdint>
-#include <iostream>
-#include <memory>
+#include <coproto/Common/macoro.h>
+#include <cryptoTools/Crypto/RandomOracle.h>
+#include <omp.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
-#include <vector>
+#include <unordered_set>
 
-#include "examples/pfrpsi/cuckoohash.h"
-#include "yacl/base/int128.h"
-#include "yacl/crypto/ecc/ec_point.h"
-#include "yacl/crypto/ecc/ecc_spi.h"
+namespace pfrpsi {
 
-using namespace std;
+namespace {
 
-inline std::vector<int32_t> GetIntersectionIdx(
-    const std::vector<std::string>& x, const std::vector<std::string>& y) {
-  std::set<std::string> set(x.begin(), x.end());
-  std::vector<int32_t> ret(y.size() / 3, -1);  // 初始化为 -1
+std::vector<int32_t> GetIntersectionIdx(const std::vector<uint8_t>& y_buf,
+                                        const std::vector<uint8_t>& x_buf,
+                                        size_t point_size) {
+  size_t num_y = y_buf.size() / point_size;
+  size_t num_x_total = x_buf.size() / point_size;
+  size_t num_x = num_x_total / 3;
 
-  yacl::parallel_for(0, y.size(), [&](size_t start, size_t end) {
-    for (size_t i = start; i < end; ++i) {
-      if (set.count(y[i]) != 0) {
-        ret[i / 3] = i / 3;
+  std::unordered_set<std::string> set;
+  set.reserve(num_y * 2);
+  for (size_t i = 0; i < num_y; ++i) {
+    set.emplace(reinterpret_cast<const char*>(y_buf.data() + i * point_size),
+                point_size);
+  }
+
+  std::vector<int32_t> ret(num_x, -1);
+#pragma omp parallel for schedule(static) if (num_x >= 1024)
+  for (size_t i = 0; i < num_x; ++i) {
+    for (size_t k = 0; k < 3; ++k) {
+      size_t idx = i * 3 + k;
+      std::string key(
+          reinterpret_cast<const char*>(x_buf.data() + idx * point_size),
+          point_size);
+      if (set.count(key) != 0) {
+        ret[i] = static_cast<int32_t>(i);
+        break;
       }
     }
-  });
+  }
 
   ret.erase(std::remove(ret.begin(), ret.end(), -1), ret.end());
-
   return ret;
 }
 
-std::vector<int32_t> EcdhPsiRecv(
-    const std::shared_ptr<yacl::link::Context>& ctx, std::vector<uint128_t>& x,
-    size_t size_y) {
-  EcdhPsi alice;
-  size_t cuckoosize = static_cast<uint32_t>(size_y * (1.27));
-  std::ifstream file("receivershare");  // 打开文件
-  if (!file.is_open()) {                // 检查文件是否成功打开
-    throw std::runtime_error("cannot open receivershare file");
+inline oc::REccPoint HashBlockAndShareToPoint(oc::block elem, int64_t share) {
+  oc::RandomOracle ro(oc::REccPoint::fromHashLength);
+  ro.Update(elem);
+  ro.Update(share);
+  std::array<uint8_t, oc::REccPoint::fromHashLength> digest;
+  ro.Final(digest);
+  return oc::REccPoint::fromHash(digest.data());
+}
+
+}  // namespace
+
+EcdhPsi::EcdhPsi(oc::PRNG& prng) {
+  oc::REccNumber sk(prng);
+  sk_bytes_.resize(sk.sizeBytes());
+  sk.toBytes(sk_bytes_.data());
+}
+
+void EcdhPsi::MaskBlocksSender(const std::vector<oc::block>& in,
+                               const std::vector<int64_t>& shares,
+                               std::vector<uint8_t>& out_buf) const {
+  if (in.size() != shares.size()) {
+    throw std::invalid_argument("MaskBlocksSender: size mismatch");
   }
+  const size_t n = in.size();
+  out_buf.resize(n * kPointSize);
 
-  std::vector<int> receivershares;  // 存储整数的向量
-  std::copy_n(std::istream_iterator<int>(file), cuckoosize,
-              std::back_inserter(receivershares));
-  file.close();  // 关闭文件
+#pragma omp parallel
+  {
+    thread_local oc::REllipticCurve tl_curve;
+    (void)tl_curve;
+    oc::REccNumber sk;
+    sk.fromBytes(sk_bytes_.data());
 
-  size_t size_x = x.size() * 3;
-  std::vector<yc::EcPoint> x_points(size_x);
-  alice.MaskUint128s_Recv(absl::MakeSpan(x), absl::MakeSpan(receivershares),
-                          absl::MakeSpan(x_points), cuckoosize);
-
-  // Send H(id)^a
-  uint64_t max_point_length =
-      alice.ec_->GetSerializeLength();  // 获取点的最大序列化长度
-  uint64_t total_length_x = max_point_length * size_x;
-
-  std::vector<uint8_t> xbuffer(total_length_x);
-  alice.PointstoBuffer(absl::MakeSpan(x_points), absl::MakeSpan(xbuffer));
-  ctx->SendAsync(
-      ctx->NextRank(),
-      yacl::ByteContainerView(xbuffer.data(), total_length_x * sizeof(uint8_t)),
-      "Send H(id)^sk");
-
-  // Receive H(id)^sk
-  uint64_t total_length_y = max_point_length * cuckoosize;
-  std::vector<uint8_t> ybuffer(total_length_y);
-  std::vector<yc::EcPoint> y_points(cuckoosize);
-  auto bufypoints = ctx->Recv(ctx->PrevRank(), "Receive H(id)^sk");
-  YACL_ENFORCE(bufypoints.size() == int64_t(total_length_y * sizeof(uint8_t)));
-  std::memcpy(ybuffer.data(), bufypoints.data(), bufypoints.size());
-  alice.BuffertoPoints(absl::MakeSpan(y_points), absl::MakeSpan(ybuffer));
-
-  std::vector<std::string> y_str(cuckoosize);
-  // y_str = y_points ^ {alice_sk}
-  alice.MaskEcPointsD(absl::MakeSpan(y_points), absl::MakeSpan(y_str));
-  std::vector<std::string> x_str(size_x);
-  auto bufx_str = ctx->Recv(ctx->PrevRank(), "Receive x_str");
-  YACL_ENFORCE(bufx_str.size() == int64_t(total_length_x * sizeof(uint8_t)));
-  std::vector<uint8_t> maskbuffer(total_length_x);
-  std::memcpy(maskbuffer.data(), bufx_str.data(), bufx_str.size());
-  alice.BuffertoStrings(absl::MakeSpan(maskbuffer), absl::MakeSpan(x_str));
-  auto z = GetIntersectionIdx(y_str, x_str);
-
-  return z;
-}
-
-void EcdhPsiSend(const std::shared_ptr<yacl::link::Context>& ctx,
-                 std::vector<uint128_t>& y, size_t size_x, size_t cuckoosize) {
-  EcdhPsi bob;
-  std::vector<yc::EcPoint> y_points(cuckoosize);
-  std::ifstream file("sendershare");  // 打开文件
-  if (!file.is_open()) {              // 检查文件是否成功打开
-    throw std::runtime_error("cannot open sendershare file");
+#pragma omp for schedule(static)
+    for (size_t idx = 0; idx < n; ++idx) {
+      oc::REccPoint pt = HashBlockAndShareToPoint(in[idx], shares[idx]);
+      pt *= sk;
+      pt.toBytes(out_buf.data() + idx * kPointSize);
+    }
   }
-  size_x = size_x * 3;
-
-  std::vector<int> sendershares;  // 存储整数的向量
-  std::copy_n(std::istream_iterator<int>(file), cuckoosize,
-              std::back_inserter(sendershares));
-  file.close();  // 关闭文件
-  // y_points = H(y) ^ {bob_sk}
-  CuckooHash cuckooHash(y.size());
-  // 插入数据到哈希表中
-  cuckooHash.Insert(y);
-  // 打印插入后的哈希表数据
-  cuckooHash.FillRandom();
-  bob.MaskUint128s_Sender(absl::MakeSpan(cuckooHash.bins_),
-                          absl::MakeSpan(sendershares),
-                          absl::MakeSpan(y_points));
-  uint64_t max_point_length =
-      bob.ec_->GetSerializeLength();  // 获取点的最大序列化长度
-
-  // Receive H(id)^sk
-  uint64_t total_length_x = size_x * max_point_length;
-  std::vector<uint8_t> buffer(total_length_x);
-  std::vector<yc::EcPoint> x_points(size_x);
-  auto bufxpoints = ctx->Recv(ctx->PrevRank(), "Receive H(id)^sk");
-  YACL_ENFORCE(bufxpoints.size() == int64_t(total_length_x * sizeof(uint8_t)));
-  std::memcpy(buffer.data(), bufxpoints.data(), bufxpoints.size());
-  bob.BuffertoPoints(absl::MakeSpan(x_points), absl::MakeSpan(buffer));
-
-  std::random_device rd;
-  std::mt19937 g(rd());
-  // 对 y_points 进行 shuffle
-  std::shuffle(y_points.begin(), y_points.end(), g);
-
-  // Send H(id)^sk
-  uint64_t total_length_y = cuckoosize * max_point_length;
-  std::vector<uint8_t> ybuffer(total_length_y);
-  bob.PointstoBuffer(absl::MakeSpan(y_points), absl::MakeSpan(ybuffer));
-  ctx->SendAsync(
-      ctx->NextRank(),
-      yacl::ByteContainerView(ybuffer.data(), total_length_y * sizeof(uint8_t)),
-      "Send H(id)^sk");
-
-  std::vector<yc::EcPoint> x_mask(size_x);
-  // x_str = x_points ^ {bob_sk}
-  bob.MaskEcPoints(absl::MakeSpan(x_points), absl::MakeSpan(x_mask));
-  yacl::parallel_for(0, x_mask.size() / 3, [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      size_t offset = idx * 3;
-      std::shuffle(x_mask.begin() + offset, x_mask.begin() + offset + 3, g);
-    }
-  });
-  std::vector<uint8_t> maskbuffer(total_length_x);
-  bob.PointstoBuffer(absl::MakeSpan(x_mask), absl::MakeSpan(maskbuffer));
-
-  ctx->SendAsync(ctx->NextRank(),
-                 yacl::ByteContainerView(maskbuffer.data(),
-                                         maskbuffer.size() * sizeof(uint8_t)),
-                 "Send x_mask");
 }
 
-void EcdhPsi::MaskStrings(absl::Span<std::string> in,
-                          absl::Span<yc::EcPoint> out) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->HashToCurve(yc::HashToCurveStrategy::Autonomous, in[idx]);
-      ec_->MulInplace(&out[idx], sk_);
-    }
-  });
-}
+void EcdhPsi::MaskBlocksRecv(const std::vector<oc::block>& in,
+                             const std::vector<int64_t>& shares,
+                             size_t cuckoosize,
+                             std::vector<uint8_t>& out_buf) const {
+  if (shares.size() < cuckoosize) {
+    throw std::invalid_argument(
+        "MaskBlocksRecv: shares smaller than cuckoosize");
+  }
+  const size_t n = in.size();
+  out_buf.resize(n * 3 * kPointSize);
 
-void EcdhPsi::MaskUint128s_Sender(absl::Span<uint128_t> in,
-                                  absl::Span<int> shares,
-                                  absl::Span<yc::EcPoint> out) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      std::stringstream ss;
-      ss << in[idx] << shares[idx];
-      std::string ssstring = ss.str();
-      out[idx] =
-          ec_->HashToCurve(yc::HashToCurveStrategy::Autonomous, ssstring);
-      ec_->MulInplace(&out[idx], sk_);
-    }
-  });
-}
+#pragma omp parallel
+  {
+    thread_local oc::REllipticCurve tl_curve;
+    (void)tl_curve;
+    oc::REccNumber sk;
+    sk.fromBytes(sk_bytes_.data());
 
-void EcdhPsi::MaskUint128s_Recv(absl::Span<uint128_t> in,
-                                absl::Span<int> shares,
-                                absl::Span<yc::EcPoint> out,
-                                size_t cuckoosize) {
-  YACL_ENFORCE(in.size() * 3 == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      for (int i = 1; i <= 3; i++) {
-        std::stringstream ss;
-        uint64_t h = GetHash(i, in[idx]) % cuckoosize;
-        ss << in[idx] << shares[h];
-        std::string ssstring = ss.str();
-        int index = idx * 3 + i - 1;
-        out[index] =
-            ec_->HashToCurve(yc::HashToCurveStrategy::Autonomous, ssstring);
-        ec_->MulInplace(&out[index], sk_);
+#pragma omp for schedule(static)
+    for (size_t idx = 0; idx < n; ++idx) {
+      for (int i = 1; i <= 3; ++i) {
+        uint64_t h = GetHash(static_cast<size_t>(i), in[idx]) % cuckoosize;
+        oc::REccPoint pt = HashBlockAndShareToPoint(in[idx], shares[h]);
+        pt *= sk;
+        size_t out_idx = idx * 3 + static_cast<size_t>(i - 1);
+        pt.toBytes(out_buf.data() + out_idx * kPointSize);
       }
     }
-  });
+  }
 }
 
-void EcdhPsi::MaskEcPoints(absl::Span<yc::EcPoint> in,
-                           absl::Span<yc::EcPoint> out) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->Mul(in[idx], sk_);
+void EcdhPsi::MaskSerializedPoints(const std::vector<uint8_t>& in_buf,
+                                   std::vector<uint8_t>& out_buf) const {
+  const size_t n = in_buf.size() / kPointSize;
+  out_buf.resize(in_buf.size());
+
+#pragma omp parallel
+  {
+    thread_local oc::REllipticCurve tl_curve;
+    (void)tl_curve;
+    oc::REccNumber sk;
+    sk.fromBytes(sk_bytes_.data());
+
+#pragma omp for schedule(static)
+    for (size_t idx = 0; idx < n; ++idx) {
+      oc::REccPoint pt;
+      pt.fromBytes(const_cast<uint8_t*>(in_buf.data() + idx * kPointSize));
+      pt *= sk;
+      pt.toBytes(out_buf.data() + idx * kPointSize);
     }
-  });
+  }
 }
 
-void EcdhPsi::MaskEcPointswithScalar(absl::Span<yc::EcPoint> in,
-                                     absl::Span<yc::EcPoint> out, yc::MPInt b) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->Mul(in[idx], b);
-    }
-  });
+coproto::task<void> EcdhPsiRecv(coproto::Socket& chl,
+                                const std::vector<oc::block>& x, size_t size_y,
+                                const std::vector<int64_t>& receivershares,
+                                std::vector<int32_t>& intersection_out,
+                                oc::PRNG& prng) {
+  EcdhPsi alice(prng);
+  size_t cuckoosize = static_cast<uint32_t>(size_y * 1.27);
+  if (cuckoosize < size_y + 1) cuckoosize = size_y + 1;
+
+  const size_t size_x = x.size() * 3;
+  std::vector<uint8_t> xbuffer;
+  alice.MaskBlocksRecv(x, receivershares, cuckoosize, xbuffer);
+
+  // Send H(id || share)^a
+  co_await chl.send(std::move(xbuffer));
+  co_await chl.flush();
+
+  // Receive H(y || share)^b (shuffled)
+  std::vector<uint8_t> ybuffer(cuckoosize * EcdhPsi::kPointSize);
+  co_await chl.recv(ybuffer);
+
+  // Compute H(y || share)^{b * a}
+  std::vector<uint8_t> y_masked;
+  alice.MaskSerializedPoints(ybuffer, y_masked);
+
+  // Receive H(x || share)^{a * b} (shuffled within each triple)
+  std::vector<uint8_t> x_masked(size_x * EcdhPsi::kPointSize);
+  co_await chl.recv(x_masked);
+
+  intersection_out = GetIntersectionIdx(y_masked, x_masked, EcdhPsi::kPointSize);
 }
 
-void EcdhPsi::MaskEcPointsD(absl::Span<yc::EcPoint> in,
-                            absl::Span<std::string> out) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->SerializePoint(ec_->Mul(in[idx], sk_));
+coproto::task<void> EcdhPsiSend(coproto::Socket& chl,
+                                const CuckooHash& cuckoo_hash, size_t size_x,
+                                const std::vector<int64_t>& sendershares,
+                                oc::PRNG& prng) {
+  EcdhPsi bob(prng);
+  const size_t cuckoosize = cuckoo_hash.cuckoolen_;
+  const size_t total_x = size_x * 3;
+
+  // Compute H(y_bin || share)^b
+  std::vector<uint8_t> ybuffer;
+  bob.MaskBlocksSender(cuckoo_hash.bins_, sendershares, ybuffer);
+
+  // Receive H(x || share)^a
+  std::vector<uint8_t> xbuffer(total_x * EcdhPsi::kPointSize);
+  co_await chl.recv(xbuffer);
+
+  // Shuffle ybuffer by point
+  std::vector<size_t> perm(cuckoosize);
+  for (size_t i = 0; i < cuckoosize; ++i) perm[i] = i;
+  std::mt19937_64 rng(prng.get<uint64_t>());
+  std::shuffle(perm.begin(), perm.end(), rng);
+
+  std::vector<uint8_t> yshuffled(ybuffer.size());
+  for (size_t i = 0; i < cuckoosize; ++i) {
+    std::memcpy(yshuffled.data() + i * EcdhPsi::kPointSize,
+                ybuffer.data() + perm[i] * EcdhPsi::kPointSize,
+                EcdhPsi::kPointSize);
+  }
+
+  // Send shuffled H(y || share)^b
+  co_await chl.send(std::move(yshuffled));
+  co_await chl.flush();
+
+  // Mask xbuffer -> H(x || share)^{a * b}
+  std::vector<uint8_t> x_masked;
+  bob.MaskSerializedPoints(xbuffer, x_masked);
+
+  // Shuffle each group of 3 points
+  for (size_t idx = 0; idx < size_x; ++idx) {
+    std::array<size_t, 3> p = {0, 1, 2};
+    std::shuffle(p.begin(), p.end(), rng);
+    std::array<uint8_t, 3 * EcdhPsi::kPointSize> tmp;
+    uint8_t* base = x_masked.data() + idx * 3 * EcdhPsi::kPointSize;
+    for (size_t k = 0; k < 3; ++k) {
+      std::memcpy(tmp.data() + k * EcdhPsi::kPointSize,
+                  base + p[k] * EcdhPsi::kPointSize, EcdhPsi::kPointSize);
     }
-  });
+    std::memcpy(base, tmp.data(), tmp.size());
+  }
+
+  // Send H(x || share)^{a * b}
+  co_await chl.send(std::move(x_masked));
+  co_await chl.flush();
 }
 
-void EcdhPsi::StringEcPoints(absl::Span<yc::EcPoint> in,
-                             absl::Span<std::string> out) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->SerializePoint(in[idx]);
-    }
-  });
-}
-
-void EcdhPsi::SubEcPoints(absl::Span<yc::EcPoint> in,
-                          absl::Span<yc::EcPoint> out, yc::EcPoint b) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->Sub(in[idx], b);
-    }
-  });
-}
-
-void EcdhPsi::AddEcPoints(absl::Span<yc::EcPoint> in,
-                          absl::Span<yc::EcPoint> out, yc::EcPoint b) {
-  YACL_ENFORCE(in.size() == out.size());
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      out[idx] = ec_->Add(in[idx], b);
-    }
-  });
-}
-
-void EcdhPsi::PointstoBuffer(absl::Span<yc::EcPoint> in,
-                             absl::Span<std::uint8_t> buffer) {
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      uint64_t offset = idx * 32;
-      ec_->SerializePoint(in[idx], buffer.data() + offset, 32);
-    }
-  });
-}
-
-void EcdhPsi::BuffertoPoints(absl::Span<yc::EcPoint> in,
-                             absl::Span<std::uint8_t> buffer) {
-  yacl::parallel_for(0, in.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      uint64_t offset = idx * 32;
-      in[idx] =
-          ec_->DeserializePoint(absl::MakeSpan(buffer.data() + offset, 32));
-    }
-  });
-}
-
-void EcdhPsi::BuffertoStrings(absl::Span<std::uint8_t> in,
-                              absl::Span<std::string> buffer) {
-  yacl::parallel_for(0, buffer.size(), [&](size_t begin, size_t end) {
-    for (size_t idx = begin; idx < end; ++idx) {
-      uint64_t offset = idx * 32;
-      buffer[idx] =
-          std::string(reinterpret_cast<const char*>(in.data() + offset), 32);
-    }
-  });
-}
+}  // namespace pfrpsi

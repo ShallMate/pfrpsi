@@ -14,26 +14,47 @@
 
 #pragma once
 
-#include <fstream>
+#include <coproto/Socket/Socket.h>
+#include <cryptoTools/Common/Defines.h>
+#include <cryptoTools/Crypto/AES.h>
+#include <cryptoTools/Crypto/PRNG.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <vector>
-
-#include "examples/pfrpsi/okvs/baxos.h"
-#include "yacl/base/int128.h"
-#include "yacl/kernel/algorithms/silent_vole.h"
-#include "yacl/utils/parallel.h"
-
-using namespace yacl::crypto;
-using namespace std;
 
 namespace VOLEPFRPSI {
 
-std::vector<int32_t> PRFPSIRecv(const std::shared_ptr<yacl::link::Context>& ctx,
-                                std::vector<uint128_t>& elem_hashes,
-                                okvs::Baxos baxos, std::vector<uint128_t>& A,
-                                std::vector<uint128_t>& C1);
+// Multiplicative inverse in GF(2^128) compatible with oc::block::gf128Mul.
+oc::block Gf128Inv(oc::block x);
 
-void PRFPSISend(const std::shared_ptr<yacl::link::Context>& ctx,
-                std::vector<uint128_t>& elem_hashes, okvs::Baxos baxos,
-                std::vector<uint128_t>& B, std::vector<uint128_t>& C2);
+// Fast hardware AES-NI Davies-Meyer hash of an int64_t share to 128-bit block.
+inline oc::block HashShare(int64_t share) {
+  return oc::mAesFixedKey.hashBlock(
+      oc::block(0x504652505349ULL, static_cast<uint64_t>(share)));
+}
 
-};  // namespace VOLEPFRPSI
+// OPRF/VOLE-based P^2FRPSI Receiver (Party 1) using native coproto::task
+// coroutine, volePSI::RsOprfReceiver, mask compression, and multi-threaded
+// google::dense_hash_map intersection.
+coproto::task<void> PRFPSIRecv(coproto::Socket& chl,
+                               oc::span<const oc::block> elem_hashes,
+                               oc::span<const oc::block> A,
+                               oc::span<const oc::block> C1,
+                               oc::span<const int64_t> receivershares,
+                               std::vector<int32_t>& intersection_out,
+                               oc::PRNG& prng, size_t num_threads = 8,
+                               size_t ssp = 40);
+
+// OPRF/VOLE-based P^2FRPSI Sender (Party 0) using native coproto::task
+// coroutine, volePSI::RsOprfSender, pipelined E transfer via chl.fork(),
+// and Montgomery's trick batch GF(2^128) inversion.
+coproto::task<void> PRFPSISend(coproto::Socket& chl,
+                               oc::span<const oc::block> elem_hashes,
+                               oc::span<const oc::block> B,
+                               oc::span<const oc::block> C2,
+                               oc::span<const int64_t> sendershares,
+                               oc::PRNG& prng, size_t num_threads = 8,
+                               size_t ssp = 40);
+
+}  // namespace VOLEPFRPSI
